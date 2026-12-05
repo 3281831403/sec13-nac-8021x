@@ -43,8 +43,6 @@ def _port(value):
         raise ValueError(ERROR)
     if any(char not in PORT_CHARS for char in text):
         raise ValueError(ERROR)
-    if not any(char.isdigit() for char in text) or not any(char.isalpha() for char in text):
-        raise ValueError(ERROR)
     if text.startswith("-") or text.endswith("-"):
         raise ValueError(ERROR)
     return text
@@ -62,23 +60,19 @@ def _mac(value):
             raise ValueError(ERROR)
         if any(char not in "0123456789abcdef" for char in part):
             raise ValueError(ERROR)
+    # The lowest bit of the first octet marks multicast/broadcast; unicast only.
+    if int(parts[0], 16) & 1:
+        raise ValueError(ERROR)
     return text
 
 
 def _session(value):
     if not isinstance(value, list) or not 1 <= len(value) <= MAX_SESSION:
         raise ValueError(ERROR)
-    steps = []
-    for item in value:
-        step = _text(item, 16)
-        if step not in SESSION_ORDER:
-            raise ValueError(ERROR)
-        if step in steps:
-            raise ValueError(ERROR)
-        steps.append(step)
-    if sorted(steps) != sorted(SESSION_ORDER[: len(steps)]):
+    # A session must be an in-order prefix of the fixed five-step sequence.
+    if value != list(SESSION_ORDER[: len(value)]):
         raise ValueError(ERROR)
-    return steps
+    return list(value)
 
 
 def _identity(value):
@@ -91,19 +85,21 @@ def _identity(value):
     if kind == "user":
         if not isinstance(text, str) or not 3 <= len(text) <= 32:
             raise ValueError(ERROR)
-        if not text[0].isalpha() or not text[0].islower():
+        if text[0] not in "abcdefghijklmnopqrstuvwxyz":
             raise ValueError(ERROR)
         if any(char not in USER_CHARS for char in text):
             raise ValueError(ERROR)
     elif kind == "cert":
         if not isinstance(text, str) or not 8 <= len(text) <= 64:
             raise ValueError(ERROR)
+        if len(text) % 2:
+            raise ValueError(ERROR)
         if any(char not in "0123456789abcdef" for char in text):
             raise ValueError(ERROR)
     else:
         if not isinstance(text, str) or not 4 <= len(text) <= 24:
             raise ValueError(ERROR)
-        if not text[0].isalpha() or not text[0].isupper():
+        if text[0] not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
             raise ValueError(ERROR)
         if any(char not in DEVICE_CHARS for char in text):
             raise ValueError(ERROR)
@@ -112,7 +108,9 @@ def _identity(value):
 
 def canonical_attempt(attempt):
     """Serialize a submitted attempt into comparable canonical bytes."""
-    return json.dumps(attempt, ensure_ascii=True).encode("ascii")
+    return json.dumps(attempt, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode(
+        "ascii"
+    )
 
 
 def digest_of(attempt):
@@ -170,6 +168,13 @@ def parse_attempt(raw):
     }
 
 
+def _fit_method(method, domain):
+    """Resolve the effective method a 'both' request settles on."""
+    if method == "both":
+        return "dot1x" if domain == "corp" else "mab"
+    return method
+
+
 def check_identity(state):
     """Check the identity shape and its fit with the method and the domain."""
     if state.get("state") != "attempt":
@@ -180,6 +185,8 @@ def check_identity(state):
     if method == "dot1x" and identity["type"] not in ("cert", "user"):
         raise ValueError(ERROR)
     if method == "mab" and identity["type"] != "device":
+        raise ValueError(ERROR)
+    if domain == "iot" and identity["type"] != "device":
         raise ValueError(ERROR)
     if domain == "guest" and identity["type"] == "cert":
         raise ValueError(ERROR)
@@ -197,10 +204,9 @@ def choose_method(state):
         return state
     method = state["attempt"]["method"]
     domain = state["attempt"]["domain"]
-    if method == "both":
-        effective = "dot1x"
-    else:
-        effective = method
+    effective = _fit_method(method, domain)
+    if effective == "mab" and state["identity"]["type"] != "device":
+        raise ValueError(ERROR)
     out = dict(state)
     out["method_used"] = effective
     out["state"] = "method"
@@ -216,14 +222,18 @@ def assign_vlan(state, policy=DEFAULT_POLICY):
     if state.get("state") != "method":
         return state
     session = state["attempt"]["session"]
+    pair = (state["attempt"]["domain"], state["method_used"])
     if session[-1:] != ["authorized"]:
+        if policy == "closed":
+            raise ValueError(ERROR)
         vlan, decision = QUARANTINE, "restricted"
     else:
-        pair = (state["attempt"]["domain"], state["method_used"])
         if pair not in VLANMAP:
             raise ValueError(ERROR)
         vlan, decision = VLANMAP[pair], "permit"
     if not 1 <= vlan <= MAX_VLAN:
+        raise ValueError(ERROR)
+    if decision == "permit" and vlan in RESERVED:
         raise ValueError(ERROR)
     out = dict(state)
     out["vlan"] = vlan
@@ -240,7 +250,7 @@ def _reject(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "vlan": 0,
         "method": "",
         "domain": "",
